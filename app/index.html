@@ -856,6 +856,143 @@ function wallToolClick(wx,wy){
   redraw();
 }
 
+/* ============================= WALL DRAG HANDLES =============================
+   Select one wall: grab either end to stretch/shrink it along its own line,
+   or grab a side (the small handle mid-wall) to make it thicker/thinner while
+   the opposite face stays put (so cabinets against that face don't move).
+   Lengths snap to the grid size when Grid is on, thickness to 1/4".
+   Ends also snap to other walls' corners when Snap is on.
+   Esc / right-click mid-drag cancels. Exact numbers can still be typed in the
+   side panel afterwards. */
+var wallHandleDrag=null;
+var WALL_HANDLE_PX=7;
+function singleSelectedWallIdx(){
+  if(sel.size!==1)return -1;
+  var k=sel.values().next().value;
+  return (k&&k[0]==='w')?+k.slice(1):-1;
+}
+function wallHandles(w){
+  var th=wallAngle(w), perp={x:-Math.sin(th),y:Math.cos(th)};
+  var mx=(w.x1+w.x2)/2, my=(w.y1+w.y2)/2;
+  return [
+    {kind:'end1',x:w.x1,y:w.y1},
+    {kind:'end2',x:w.x2,y:w.y2},
+    {kind:'face',side:1,x:mx+perp.x*w.t/2,y:my+perp.y*w.t/2},
+    {kind:'face',side:-1,x:mx-perp.x*w.t/2,y:my-perp.y*w.t/2}
+  ];
+}
+var WALL_FACE_HANDLE_GAP=10; // px the side handle floats outside the face, clear of windows/doors on the wall
+function wallHandleScreenPt(w,h){
+  var cp=iToC(h.x,h.y);
+  if(h.kind!=='face')return cp;
+  var th=wallAngle(w), px=-Math.sin(th)*h.side, py=Math.cos(th)*h.side; // outward normal (world)
+  return {x:cp.x+px*WALL_FACE_HANDLE_GAP,y:cp.y-py*WALL_FACE_HANDLE_GAP}; // screen y is flipped
+}
+function hitWallHandle(e){
+  if(viewMode!=='plan'||activeTool!=='select')return null;
+  var idx=singleSelectedWallIdx(); if(idx<0||!walls[idx])return null;
+  var r=CV.getBoundingClientRect(), px=e.clientX-r.left, py=e.clientY-r.top;
+  var best=null, bd=WALL_HANDLE_PX+4;
+  wallHandles(walls[idx]).forEach(function(h){
+    var sp=wallHandleScreenPt(walls[idx],h);
+    var d=Math.hypot(sp.x-px,sp.y-py);
+    if(d<bd){bd=d;best=h;}
+  });
+  return best?{idx:idx,h:best}:null;
+}
+function wallHandleCursor(hit){
+  var w=walls[hit.idx];
+  var horiz=Math.abs(w.x2-w.x1)>=Math.abs(w.y2-w.y1); // wall runs mostly left-right on screen
+  if(hit.h.kind==='face')return horiz?'ns-resize':'ew-resize';
+  return horiz?'ew-resize':'ns-resize';
+}
+function findWallEndpointSnapExcept(wx,wy,tol,skip){
+  var best=null,bd=tol;
+  walls.forEach(function(w){
+    if(w===skip)return;
+    [{x:w.x1,y:w.y1},{x:w.x2,y:w.y2}].forEach(function(p){
+      var dd=Math.hypot(p.x-wx,p.y-wy);
+      if(dd<bd){bd=dd;best=p;}
+    });
+  });
+  return best;
+}
+function startWallHandleDrag(hit,e){
+  var w=walls[hit.idx];
+  pushUndo();
+  // things positioned along the wall are measured from its start point, so if
+  // the start end moves they need shifting to stay where they are in the room
+  var deps={win:[],door:[],bs:[],ed:[]};
+  windows.forEach(function(x,i){if(x.wallId===w.id)deps.win.push({i:i,dist:x.dist});});
+  doors.forEach(function(x,i){if(x.wallId===w.id)deps.door.push({i:i,dist:x.dist});});
+  backsplashes.forEach(function(x,i){if(x.wallId===w.id)deps.bs.push({i:i,dist:x.dist});});
+  elevDims.forEach(function(x,i){if(x.wallId===w.id)deps.ed.push({i:i,a:x.p1.x,b:x.p2.x,c:x.offPt.x});});
+  // remember where on the handle you grabbed so the face/end doesn't jump to the cursor
+  var grab={x:0,y:0};
+  if(e){var gp=getRawWXY(e);grab={x:gp.x-hit.h.x,y:gp.y-hit.h.y};}
+  wallHandleDrag={idx:hit.idx,kind:hit.h.kind,side:hit.h.side,orig:JSON.parse(JSON.stringify(w)),deps:deps,label:null,grab:grab};
+  CV.style.cursor=wallHandleCursor(hit);
+}
+function shiftWallDeps(deps,s){
+  deps.win.forEach(function(x){if(windows[x.i])windows[x.i].dist=x.dist-s;});
+  deps.door.forEach(function(x){if(doors[x.i])doors[x.i].dist=x.dist-s;});
+  deps.bs.forEach(function(x){if(backsplashes[x.i])backsplashes[x.i].dist=x.dist-s;});
+  deps.ed.forEach(function(x){var d=elevDims[x.i];if(d){d.p1.x=x.a-s;d.p2.x=x.b-s;d.offPt.x=x.c-s;}});
+}
+function updateWallHandleDrag(e){
+  var d=wallHandleDrag, w=walls[d.idx], o=d.orig;
+  if(!w){wallHandleDrag=null;return;}
+  var p=getRawWXY(e); p={x:p.x-d.grab.x,y:p.y-d.grab.y};
+  var th=Math.atan2(o.y2-o.y1,o.x2-o.x1);
+  var dir={x:Math.cos(th),y:Math.sin(th)}, perp={x:-Math.sin(th),y:Math.cos(th)};
+  var gsz=gridSnapSize>0?gridSnapSize:0.125;
+  if(d.kind==='face'){
+    var off=(p.x-o.x1)*perp.x+(p.y-o.y1)*perp.y; // cursor's signed distance from the original centerline
+    var fixed=-d.side*o.t/2;                       // the opposite face stays where it is
+    var t=d.side*(off-fixed);
+    t=Math.round(t/0.25)*0.25;
+    t=Math.max(1,Math.min(48,t));
+    var c=fixed+d.side*t/2;                        // new centerline offset
+    var cxo=perp.x*c, cyo=perp.y*c;
+    if(o.y1===o.y2)cxo=0; if(o.x1===o.x2)cyo=0;    // keep exact axis walls free of float residue
+    w.t=t; w.x1=o.x1+cxo; w.y1=o.y1+cyo; w.x2=o.x2+cxo; w.y2=o.y2+cyo;
+    d.label={x:(w.x1+w.x2)/2+perp.x*(c+d.side*t/2),y:(w.y1+w.y2)/2+perp.y*(c+d.side*t/2),text:'Thickness '+fmtI(t)};
+    st('Wall thickness '+fmtI(t)+' — release to set. Type an exact value in the side panel any time.');
+  } else {
+    var L0=Math.hypot(o.x2-o.x1,o.y2-o.y1);
+    var isEnd=d.kind==='end2';
+    var fx=isEnd?o.x1:o.x2, fy=isEnd?o.y1:o.y2;  // the end that stays put
+    var sg=isEnd?1:-1, mx=dir.x*sg, my=dir.y*sg;   // direction from the fixed end toward the one being dragged
+    var snapP=snapEnabled?findWallEndpointSnapExcept(p.x,p.y,snapTol(),w):null;
+    var L;
+    if(snapP){L=(snapP.x-fx)*mx+(snapP.y-fy)*my;}
+    else{L=(p.x-fx)*mx+(p.y-fy)*my; if(gridOn)L=Math.round(L/gsz)*gsz;}
+    L=Math.max(1,L);
+    var nx=fx+mx*L, ny=fy+my*L;
+    if(o.y1===o.y2)ny=fy; if(o.x1===o.x2)nx=fx;
+    if(isEnd){w.x2=nx;w.y2=ny;}
+    else{w.x1=nx;w.y1=ny;shiftWallDeps(d.deps,L0-L);}
+    d.label={x:nx,y:ny,text:'Length '+fmtI(L)+(snapP?'  (to corner)':'')};
+    st('Wall length '+fmtI(L)+' — release to set. Type an exact value in the side panel any time.');
+  }
+  redraw();
+}
+function endWallHandleDrag(){
+  var d=wallHandleDrag; wallHandleDrag=null;
+  var w=walls[d.idx];
+  if(w&&w.x1===d.orig.x1&&w.y1===d.orig.y1&&w.x2===d.orig.x2&&w.y2===d.orig.y2&&w.t===d.orig.t){
+    if(undoStack.length)undoStack.pop(); // just a click on the handle — nothing changed
+  }
+  st('');showProps();redraw();
+}
+function cancelWallHandleDrag(){
+  var d=wallHandleDrag; wallHandleDrag=null;
+  walls[d.idx]=d.orig;
+  shiftWallDeps(d.deps,0);
+  if(undoStack.length)undoStack.pop();
+  st('');showProps();redraw();
+}
+
 /* ============================= CABINET LIBRARY UI ============================= */
 function buildLibUI(){
   var html='';
@@ -1392,6 +1529,7 @@ CV.addEventListener('mousedown',function(e){
   }
   if(activeTool==='select'){
     var shiftKey=e.shiftKey||e.ctrlKey;
+    if(!shiftKey){var whHit=hitWallHandle(e);if(whHit){startWallHandleDrag(whHit,e);return;}}
     var ci=hitCabinet(wxy.x,wxy.y,'topmost'); // wall cabinets and sink fixtures render on top of everything
     var bi=ci<0?hitBacksplash(wxy.x,wxy.y):-1; // backsplash renders on top of the countertop
     var fi=(ci<0&&bi<0)?hitWaterfall(wxy.x,wxy.y):-1; // waterfall leg sits right on the countertop edge
@@ -1459,6 +1597,8 @@ CV.addEventListener('mousemove',function(e){
     return;
   }
   if(panning){VX=pvx+(e.clientX-panX);VY=pvy+(e.clientY-panY);redraw();return;}
+  if(wallHandleDrag){updateWallHandleDrag(e);return;}
+  if(activeTool==='select'&&!dragging&&!boxSel){var whHov=hitWallHandle(e);var whCur=whHov?wallHandleCursor(whHov):'default';if(CV.style.cursor!==whCur)CV.style.cursor=whCur;}
   if(activeTool==='waterfall'){var rw=getRawWXY(e);if(updateWaterfallHover(rw.x,rw.y))redraw();}
   var wxy=getWXY(e);
   gs('xv','textContent',wxy.x.toFixed(3));
@@ -1580,6 +1720,7 @@ CV.addEventListener('mouseup',function(e){
     return;
   }
   if(panning){panning=false;CV.style.cursor=activeTool==='pan'?'grab':'default';return;}
+  if(wallHandleDrag){endWallHandleDrag();return;}
   if(dragging){dragging=false;showProps();redraw();return;}
   if(boxSel){
     boxSel=false;
@@ -1613,6 +1754,7 @@ CV.addEventListener('contextmenu',function(e){e.preventDefault();if(viewMode==='
 function cancelCurrent(){
   if(g('promptModal').classList.contains('on')){closePrompt(false);return;}
   if(viewMode==='3d'){toggle3D();return;}
+  if(wallHandleDrag){cancelWallHandleDrag();return;}
   if(dragging){
     dragGroupOrig.forEach(function(item){
       if(item.type==='c')cabinets[item.idx]=item.orig;
@@ -2589,7 +2731,9 @@ function drawWalls(){
         CX.fillText('knee wall ('+Math.round(w.h)+'"h)',midx,midy);
       }
     }
-    if(sel_){
+    if(sel_&&singleSelectedWallIdx()===i&&viewMode==='plan'){
+      // handles are drawn last in redraw() so nothing covers them
+    } else if(sel_){
       // Mark the true reference points (the centerline endpoints that actually
       // snap to the grid/walls) — the wall's visible thickness extends past
       // these by half the thickness on each side, which won't itself land on
@@ -2611,6 +2755,36 @@ function drawWalls(){
     CX.setLineDash([]);
     var ap=iToC(wallAnchor.x,wallAnchor.y);
     CX.beginPath();CX.arc(ap.x,ap.y,4,0,Math.PI*2);CX.fillStyle='#4a9de0';CX.fill();
+  }
+}
+function drawWallHandles(w,i){
+  var th=wallAngle(w);
+  wallHandles(w).forEach(function(h){
+    var cp=wallHandleScreenPt(w,h), active=wallHandleDrag&&wallHandleDrag.idx===i&&wallHandleDrag.kind===h.kind&&(h.kind!=='face'||wallHandleDrag.side===h.side);
+    CX.save();
+    CX.translate(cp.x,cp.y);
+    if(h.kind==='face'){
+      // a small bar along the wall, so it reads as "pull this side"
+      CX.rotate(-th);
+      CX.fillStyle=active?'#ffd76a':'#ffffff';CX.strokeStyle='#1a6bb5';CX.lineWidth=1.5;
+      CX.beginPath();CX.rect(-9,-3.5,18,7);CX.fill();CX.stroke();
+    } else {
+      var s=WALL_HANDLE_PX;
+      CX.fillStyle=active?'#ffffff':'#ffd76a';CX.strokeStyle='#1a1a1a';CX.lineWidth=1.2;
+      CX.beginPath();CX.rect(-s/2-1,-s/2-1,s+2,s+2);CX.fill();CX.stroke();
+    }
+    CX.restore();
+  });
+  var d=wallHandleDrag;
+  if(d&&d.idx===i&&d.label){
+    var lp=iToC(d.label.x,d.label.y);
+    CX.save();
+    CX.font='bold 12px Arial';
+    var tw=CX.measureText(d.label.text).width+12;
+    var bx=lp.x+12, by=lp.y-28;
+    CX.fillStyle='rgba(20,30,45,0.92)';CX.beginPath();CX.rect(bx,by,tw,20);CX.fill();
+    CX.fillStyle='#fff';CX.textAlign='left';CX.textBaseline='middle';CX.fillText(d.label.text,bx+6,by+10);
+    CX.restore();
   }
 }
 function drawCabinet(c,idx){
@@ -3661,6 +3835,8 @@ function redraw(){
   }
   drawGhost();
   drawDims();
+  var whIdx=singleSelectedWallIdx();
+  if(whIdx>=0&&walls[whIdx]&&!printMode)drawWallHandles(walls[whIdx],whIdx);
   drawBoxSel();
   if(slabPanelOn)drawSlabLayout();
 }
