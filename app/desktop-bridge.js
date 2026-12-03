@@ -36,7 +36,7 @@
   /* ---- file contents: same format the browser version saves ---- */
   function serialize() {
     var slabsOut = slabs.map(function (s) { return { id: s.id, dataUrl: s.dataUrl, wIn: s.wIn, hIn: s.hIn }; });
-    return JSON.stringify({ walls: walls, cabinets: cabinets, counters: counters, dims: dims, windows: windows, doors: doors, elevDims: elevDims, backsplashes: backsplashes, waterfalls: waterfalls, slabs: slabsOut }, null, 1);
+    return JSON.stringify({ walls: walls, cabinets: cabinets, counters: counters, dims: dims, windows: windows, doors: doors, elevDims: elevDims, backsplashes: backsplashes, waterfalls: waterfalls, slabs: slabsOut, display: (typeof getDisplaySettings === 'function' ? getDisplaySettings() : undefined) }, null, 1);
   }
 
   // New objects get ids from a counter that starts at 1 every launch. After
@@ -63,6 +63,7 @@
     walls = s.walls || []; cabinets = s.cabinets || []; counters = s.counters || []; dims = s.dims || [];
     windows = s.windows || []; doors = s.doors || []; elevDims = s.elevDims || [];
     backsplashes = s.backsplashes || []; waterfalls = s.waterfalls || [];
+    if (typeof applyDisplaySettings === 'function') applyDisplaySettings(s.display);
     undoStack = []; redoStack = [];
     sel.clear(); showProps(); zoomFit();
     var slabsIn = s.slabs || [], loaded = new Array(slabsIn.length), pending = slabsIn.length, fixes = 0;
