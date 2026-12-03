@@ -4987,20 +4987,40 @@ function s3Waterfall(S,wf){
     }
   });
 }
+// True when a cabinet was placed backwards: its front is pressed into a wall
+// while its back is open to the room. Front View can't tell the difference,
+// but in 3D the doors would end up buried in the wall, so we flip them out.
+function minWallClearance(p){
+  var best=Infinity;
+  walls.forEach(function(w){var d=distPtSeg(p.x,p.y,w.x1,w.y1,w.x2,w.y2).d-(w.t||0)/2;if(d<best)best=d;});
+  return best;
+}
+function cabFacesWall(c){
+  if(!walls.length||c.corner||c.curved)return false;
+  var cn=cabCorners(c);
+  var fm={x:(cn[2].x+cn[3].x)/2,y:(cn[2].y+cn[3].y)/2},bm={x:(cn[0].x+cn[1].x)/2,y:(cn[0].y+cn[1].y)/2};
+  var nx=fm.x-bm.x,ny=fm.y-bm.y,nl=Math.hypot(nx,ny)||1;nx/=nl;ny/=nl;
+  var df=minWallClearance({x:fm.x+nx*1.5,y:fm.y+ny*1.5}); // just outside the front
+  var db=minWallClearance({x:bm.x-nx*1.5,y:bm.y-ny*1.5}); // just outside the back
+  return df<0.75&&db>4;
+}
+function cabFrontFrame3(c,ztop){
+  var cn=cabCorners(c),rev=cabFacesWall(c);
+  // A = the cabinet's own left corner on the face we put doors on, B = its right
+  var A=rev?cn[0]:cn[3],B=rev?cn[1]:cn[2];
+  var opp=rev?[cn[2],cn[3]]:[cn[0],cn[1]];
+  var fm={x:(A.x+B.x)/2,y:(A.y+B.y)/2},bm={x:(opp[0].x+opp[1].x)/2,y:(opp[0].y+opp[1].y)/2};
+  var nx=fm.x-bm.x,ny=fm.y-bm.y,nl=Math.hypot(nx,ny)||1;nx/=nl;ny/=nl;
+  var R={x:-ny,y:nx}; // your right-hand side while facing the doors
+  var leftIsA=(A.x*R.x+A.y*R.y)<=(B.x*R.x+B.y*R.y);
+  var o=leftIsA?A:B;
+  return {o:o,R:R,N:{x:nx,y:ny},ztop:ztop,w:Math.hypot(B.x-A.x,B.y-A.y),flipped:!leftIsA,reversed:rev,
+    P:function(x,y,d){return [o.x+R.x*x+nx*d,o.y+R.y*x+ny*d,ztop-y];}};
+}
 /* ---- 3D cabinet fronts ----
    A frame on the cabinet's front plane: x runs left->right as you face the
    cabinet, y runs DOWN from the cabinet top (matching the Front View layout),
    d comes out toward the room. */
-function cabFrontFrame3(c,ztop){
-  var cn=cabCorners(c),fr=cn[2],fl=cn[3];
-  var bm={x:(cn[0].x+cn[1].x)/2,y:(cn[0].y+cn[1].y)/2},fm={x:(fr.x+fl.x)/2,y:(fr.y+fl.y)/2};
-  var nx=fm.x-bm.x,ny=fm.y-bm.y,nl=Math.hypot(nx,ny)||1;nx/=nl;ny/=nl;
-  var R={x:-ny,y:nx}; // your right-hand side while facing the cabinet front
-  var leftIsFL=(fl.x*R.x+fl.y*R.y)<=(fr.x*R.x+fr.y*R.y);
-  var o=leftIsFL?fl:fr;
-  return {o:o,R:R,N:{x:nx,y:ny},ztop:ztop,w:Math.hypot(fr.x-fl.x,fr.y-fl.y),flipped:!leftIsFL,
-    P:function(x,y,d){return [o.x+R.x*x+nx*d,o.y+R.y*x+ny*d,ztop-y];}};
-}
 // axis-aligned box in front-frame coords: l..r across, t..b down, d0..d1 out
 function s3FBox(S,F,l,t,r,b,d0,d1,rgb,outline){
   var P=F.P,N=[F.N.x,F.N.y,0],Rn=[F.R.x,F.R.y,0];
