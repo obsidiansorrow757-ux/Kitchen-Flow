@@ -1985,7 +1985,8 @@ function showProps(){
       '<label class="sl">Front View height adjustment (in)</label>'+
       '<input class="si" id="propElevOffset" type="number" value="'+(c.elevOffset||0)+'" step="0.25" onchange="propEditElevOffset()">'+
       '<div style="font-size:10px;color:#888;margin:-3px 0 6px">Nudges this cabinet up (+) or down (\u2212) in Front View only — e.g. to sit crown molding exactly on top of a soffit filler.</div>'+
-      '<div class="row2"><button class="sb" onclick="rotateSelected(90)">Rotate 90°</button><button class="sb" onclick="deleteSelected()">Delete</button></div>';
+      '<div class="row2"><button class="sb" onclick="rotateSelected(90)">Rotate 90°</button><button class="sb" onclick="deleteSelected()">Delete</button></div>'+
+      '<button class="sb'+(c.doorsFlip?' pr':'')+'" onclick="toggleDoorsFlip()" title="Puts this cabinet\'s doors, drawers and pulls on the other side in the 3D view">'+(c.doorsFlip?'Doors Flipped (click to undo)':'Flip Doors to Other Side')+'</button>';
   } else if(key[0]==='w'){
     var w=walls[+key.slice(1)];
     panel.style.display='block';
@@ -4995,14 +4996,51 @@ function minWallClearance(p){
   walls.forEach(function(w){var d=distPtSeg(p.x,p.y,w.x1,w.y1,w.x2,w.y2).d-(w.t||0)/2;if(d<best)best=d;});
   return best;
 }
+// Distance along a ray (from p in direction n) to the nearest OTHER floor
+// cabinet, or null if none within reach. Cabinets touching at the start
+// (e.g. a back-to-back island partner) are ignored.
+function rayToCabinet(c,p,n,reach){
+  var others=cabinets.filter(function(o){return o!==c&&o.kind!=='wall'&&o.kind!=='sink'&&!isCooktopItem(o);});
+  var start={x:p.x+n.x*4,y:p.y+n.y*4};
+  others=others.filter(function(o){return !pointInPoly(start.x,start.y,cabDisplayPoly(o));});
+  for(var d=6;d<=reach;d+=3){
+    var q={x:p.x+n.x*d,y:p.y+n.y*d};
+    if(minWallClearance(q)<0)return null; // a wall is in the way: nothing past it counts
+    for(var i=0;i<others.length;i++)if(pointInPoly(q.x,q.y,cabDisplayPoly(others[i])))return d;
+  }
+  return null;
+}
+// another cabinet pressed against this one's back (double-sided island): leave both as placed
+function backToBackPartner(c,bm,n){
+  var q={x:bm.x+n.x*4,y:bm.y+n.y*4};
+  return cabinets.some(function(o){return o!==c&&o.kind!=='wall'&&pointInPoly(q.x,q.y,cabDisplayPoly(o));});
+}
+// Which side of the cabinet the doors go on in 3D.
+//  - Against a wall: doors face away from the wall (catches cabinets placed backwards).
+//  - Island / peninsula: doors face the rest of the kitchen, not the open side.
+//  - "Flip doors" in the cabinet's properties reverses whatever this decides.
 function cabFacesWall(c){
-  if(!walls.length||c.corner||c.curved)return false;
+  if(c.corner||c.curved)return false;
+  var auto=false;
   var cn=cabCorners(c);
   var fm={x:(cn[2].x+cn[3].x)/2,y:(cn[2].y+cn[3].y)/2},bm={x:(cn[0].x+cn[1].x)/2,y:(cn[0].y+cn[1].y)/2};
   var nx=fm.x-bm.x,ny=fm.y-bm.y,nl=Math.hypot(nx,ny)||1;nx/=nl;ny/=nl;
-  var df=minWallClearance({x:fm.x+nx*1.5,y:fm.y+ny*1.5}); // just outside the front
-  var db=minWallClearance({x:bm.x-nx*1.5,y:bm.y-ny*1.5}); // just outside the back
-  return df<0.75&&db>4;
+  var df=walls.length?minWallClearance({x:fm.x+nx*1.5,y:fm.y+ny*1.5}):Infinity;
+  var db=walls.length?minWallClearance({x:bm.x-nx*1.5,y:bm.y-ny*1.5}):Infinity;
+  if(df<0.75&&db>4)auto=true;
+  else if(df>4&&db>4&&c.kind!=='wall'&&!backToBackPartner(c,bm,{x:-nx,y:-ny})){
+    var hf=rayToCabinet(c,fm,{x:nx,y:ny},144),hb=rayToCabinet(c,bm,{x:-nx,y:-ny},144);
+    if(hb!==null&&(hf===null||hf>hb+12))auto=true;
+  }
+  return c.doorsFlip?!auto:auto;
+}
+function toggleDoorsFlip(){
+  var keys=Array.from(sel).filter(function(k){return k[0]==='c';});
+  if(!keys.length)return;
+  pushUndo();
+  keys.forEach(function(k){var c=cabinets[+k.slice(1)];if(c)c.doorsFlip=!c.doorsFlip;});
+  scene3dDirty=true;showProps();redraw();
+  toast('Doors flipped to the other side (3D view)');
 }
 function cabFrontFrame3(c,ztop){
   var cn=cabCorners(c),rev=cabFacesWall(c);
